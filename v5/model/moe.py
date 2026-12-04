@@ -114,6 +114,7 @@ class MoEConfig:
     router_logit_std: float = 0.05
     expert_init_std: float = 0.02
     down_init_std: Optional[float] = None   # None = expert_init_std; 0.0 = zero-init expert and shared down projections (X24 arm, paper 2609.19107 recipe)
+    center_bias: bool = False           # OPTIONAL (review R-T12): subtract the mean of logit_bias after each update. OFF by default (unchanged behaviour). Routing is unchanged in theory; the stored bias values are not.
     tiered_controller: bool = False     # V4 controller (EMA band, quadratic boost), default OFF
     tier_cap_lo: float = 0.02
     tier_cap_hi: float = 0.15
@@ -200,6 +201,8 @@ class MoERouter(nn.Module):
                 sign = torch.where(u < 1.0 / E, torch.ones_like(u), -torch.ones_like(u))
                 step = torch.where(below, c.bias_update_rate * up, torch.where(above, -c.bias_update_rate * dn, c.bias_update_rate * sign))
                 self.logit_bias += step
+            if c.center_bias:                                                   # review R-T12: top-k is shift invariant; the sign rule is not zero-mean, so the bias drifts
+                self.logit_bias -= self.logit_bias.mean()
         self._acc_load.zero_(); self._acc_assign.zero_()
         return frac
 
