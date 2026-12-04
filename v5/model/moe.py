@@ -82,10 +82,17 @@ def dispatch_rows(flat_x: torch.Tensor, K: int, order: torch.Tensor, dtype=None)
     return x.unsqueeze(1).expand(N, K, d).reshape(N * K, d)[order]
 
 
-def combine_rows(ye: torch.Tensor, order: torch.Tensor, N: int, K: int) -> torch.Tensor:
-    """sum over the K slots of each token of ye [N*K, d] (rows in `order`), fp32, in a fixed order; returns [N, d] fp32"""
+def combine_rows(ye: torch.Tensor, order: torch.Tensor, N: int, K: int, w: Optional[torch.Tensor] = None) -> torch.Tensor:
+    """sum over the K slots of each token of ye [N*K, d] (rows in `order`), fp32, in a fixed order; returns [N, d] fp32.
+    w [N, K] (optional, token-major, e.g. topk_weight): the routing weights, multiplied in fp32 here instead of being rounded to the activation dtype first (review R-T12:
+    a bf16 `ye * w.to(bf16)` adds ~2.3e-3 relative error, one extra bf16 rounding).
+    Without w the gather is done in the ye dtype and the sum accumulates in fp32 (sum(dtype=fp32)): bitwise identical to the old `ye.float()[inv]...sum(1)`,
+    but without the [N*K, d] fp32 copy (see the speed table in REVIEW_TEAM12_NUMERICS.md)."""
     inv = torch.empty_like(order); inv[order] = torch.arange(order.numel(), device=order.device)
-    return ye.float()[inv].view(N, K, ye.shape[-1]).sum(1)
+    g = ye[inv].view(N, K, ye.shape[-1])
+    if w is None:
+        return g.sum(1, dtype=torch.float32)
+    return (g * w.view(N, K, 1).float()).sum(1)
 
 
 class _AddAuxLoss(torch.autograd.Function):
@@ -252,8 +259,8 @@ class MoEFFN(nn.Module):
         he = F.silu(gg(xs, self.W_gate.to(dt), offsets, N)) * gg(xs, self.W_up.to(dt), offsets, N)
         if self.training and self.cfg.dropout > 0:
             he = F.dropout(he, p=self.cfg.dropout)
-        ye = gg(he, self.W_down.to(dt), offsets, N) * w.unsqueeze(-1).to(dt)
-        return combine_rows(ye, order, N, K).to(flat_x.dtype)                   # P0.1: fixed-order fp32 combine (was index_add_ with repeated indices)
+        ye = gg(he, self.W_down.to(dt), offsets, N)
+        return combine_rows(ye, order, N, K, topk_weight.reshape(N, K)).to(flat_x.dtype)   # P0.1: fixed-order fp32 combine; routing weights multiplied in fp32 inside it (R-T12)
 
     def _routed(self, flat_x, topk_idx, topk_weight):
         """Torch path: sort assignments by expert, per-expert SwiGLU on its token group, weighted index_add. Reference for the fused path."""
@@ -274,8 +281,8 @@ class MoEFFN(nn.Module):
             he = F.silu(xe @ self.W_gate[e].to(xe.dtype)) * (xe @ self.W_up[e].to(xe.dtype))
             if self.training and self.cfg.dropout > 0:
                 he = F.dropout(he, p=self.cfg.dropout)
-            ye = (he @ self.W_down[e].to(xe.dtype)) * we.unsqueeze(-1).to(xe.dtype)
-            out.index_add_(0, ti, ye.float())
+            ye = (he @ self.W_down[e].to(xe.dtype)).float() * we.unsqueeze(-1).float()   # R-T12: routing weight in fp32, as in the grouped path
+            out.index_add_(0, ti, ye)
             start += c
         return out.to(flat_x.dtype)
 
