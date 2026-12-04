@@ -1,6 +1,6 @@
 """Edge-case and dtype gates for moe.py (CPU; CUDA parts skip without a GPU). Review R-T12.
 Covers: empty input, length one, K == E, top_k > E, keep mask all False, grouped vs torch path, aux-gradient injection, buffer dtypes under model.to(bf16/fp16),
-bias drift / centering, routing-weight precision, deterministic combine, two-process (gloo) bias update."""
+bias update, routing-weight precision, deterministic combine, two-process (gloo) bias update."""
 import copy, os, sys, tempfile
 import pytest, torch
 import v5.model.moe as M
@@ -103,35 +103,18 @@ def test_buffers_keep_their_dtype_under_model_to(dt):
 
 
 def test_update_balance_step_is_exact_in_fp32_and_sign_rule():
-    r = MoERouter(cfg(center_bias=False)).train()
+    r = MoERouter(cfg()).train()
     r._acc_load.copy_(torch.tensor([100., 0, 0, 0, 0, 0, 0, 0], dtype=torch.float64)); r._acc_assign.fill_(100.)
     r.update_balance(); lr = r.cfg.bias_update_rate
     assert torch.allclose(r.logit_bias, torch.tensor([-lr] + [lr] * 7)) and float(r._acc_assign) == 0.0
-    r2 = MoERouter(cfg(center_bias=False)); r2.update_balance()                      # no assignments: no change
+    r2 = MoERouter(cfg()); r2.update_balance()                      # no assignments: no change
     assert torch.equal(r2.logit_bias, torch.zeros(8))
 
 
-def test_bias_does_not_drift_with_centering():
-    """Without centering the sign rule is not zero-mean: the bias mean drifts (measured 0.34 after 5000 steps at E=96); the tiered option drifts by 37 in 3000 steps."""
-    res = {}
-    for center in (False, True):
-        torch.manual_seed(0); r = MoERouter(MoEConfig(d_model=32, num_experts=96, top_k=8, center_bias=center)).train()
-        for _ in range(600): r(torch.randn(1, 256, 32)); r.update_balance()
-        res[center] = float(r.logit_bias.mean().abs())
-    assert res[False] > 1e-3 and res[True] < 1e-6, res
-
-
-def test_centering_does_not_change_routing():
-    torch.manual_seed(0); r = MoERouter(cfg(num_experts=32, top_k=4)); x = torch.randn(2, 50, 32)
-    r.logit_bias.copy_(torch.randn(32) * 0.01 + 0.5); i0, _, _ = r(x)
-    r.logit_bias -= r.logit_bias.mean(); i1, _, _ = r(x)
-    assert torch.equal(i0.sort(-1).values, i1.sort(-1).values)
-
-
-def test_tiered_controller_runs_and_is_centred():
-    r = MoERouter(MoEConfig(d_model=32, num_experts=96, top_k=8, tiered_controller=True, center_bias=True)).train()
+def test_tiered_controller_runs():
+    r = MoERouter(MoEConfig(d_model=32, num_experts=96, top_k=8, tiered_controller=True)).train()
     for _ in range(50): r(torch.randn(1, 128, 32)); r.update_balance()
-    assert abs(float(r.logit_bias.mean())) < 1e-6 and torch.isfinite(r._ema_usage).all()
+    assert torch.isfinite(r.logit_bias).all() and torch.isfinite(r._ema_usage).all()
 
 
 def test_router_matmul_is_fp32_under_bf16_autocast_and_bf16_input():

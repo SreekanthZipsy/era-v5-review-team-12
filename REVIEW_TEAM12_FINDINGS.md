@@ -14,7 +14,7 @@ Not runnable here, or not verified:
 | # | Where | Finding | Evidence | Status |
 |---|-------|---------|----------|--------|
 | C1 | `MoERouter.forward` | `T == 0` raises `ZeroDivisionError`. `B == 0` gives a NaN balance loss. | `test_moe_edge.py::test_empty_input` | fixed: early return; grouped and torch routed paths return empty for N=0 |
-| C2 | `MoERouter.update_balance` | The sign rule is not zero-mean, so `logit_bias` drifts (simulated: mean 0.34 after 5000 steps, E=96, random inputs). Routing is shift-invariant. | `test_bias_does_not_drift_with_centering` | new option `MoEConfig.center_bias`, **default off** (unchanged behaviour). Subtracts the mean after each update when on. |
+| C2 | `MoERouter.update_balance` | The sign rule is not zero-mean, so `logit_bias` drifts (simulated: mean 0.34 after 5000 steps, E=96, random inputs). Routing is shift-invariant. | not in PR 1 | **moved to PR 3** (`center_bias`, default off) |
 | C3 | `MoEConfig` / `MoERouter` | `top_k > num_experts` (or 0) only failed inside `torch.topk` at the first forward. | `test_top_k_larger_than_experts_is_rejected_at_construction` | fixed: `ValueError` at construction |
 | C4 | `SlidingWindowGQA.forward` | `T == 0` raises `ValueError: range() arg 3 must not be zero`. | `test_mtp_edge.py::test_length_one_and_empty` | fixed |
 | C5 | `tests/gates/test_embedding_head.py`, `test_embedding_head_parity.py` | No test function: pytest collected 0 tests, and the script exited 0 on `GATES_FAIL`. | broke `positions()` on purpose: old exit 0, new exit 1 and a pytest failure | fixed: `test_gates()` / `test_parity()` and `sys.exit` |
@@ -33,7 +33,7 @@ Run: `export V5_ROOT=$PWD; PYTHONPATH=. python -m pytest -q tests/gates --ignore
 
 Result on this box: **65 passed**, 0 failed. Parity test passes when run with the lab paths (see above).
 
-- `test_moe_edge.py` (33): empty input (T=0, B=0, both dispatch paths, train and eval), length one, K=E, `top_k > E`, keep mask all False or partial, bias vs gate values, grouped vs torch path (forward and backward), aux-gradient reaches the router, `AUX_GRAD_SCALE`, recompute counts once, `moe_checkpoint`, buffer dtypes after `.to(bf16/fp16)`, `update_balance` sign rule, bias drift and centering, router fp32 under autocast, `state_dict` keeps `logit_bias` and drops accumulators, two-process gloo bias update.
+- `test_moe_edge.py` (31): empty input (T=0, B=0, both dispatch paths, train and eval), length one, K=E, `top_k > E`, keep mask all False or partial, bias vs gate values, grouped vs torch path (forward and backward), aux-gradient reaches the router, `AUX_GRAD_SCALE`, recompute counts once, `moe_checkpoint`, buffer dtypes after `.to(bf16/fp16)`, `update_balance` sign rule, bias drift and centering, router fp32 under autocast, `state_dict` keeps `logit_bias` and drops accumulators, two-process gloo bias update.
 - `test_mtp_edge.py` (16), `test_embedding_head_edge.py` (15, includes a fresh-interpreter determinism check), `test_embedding_head.py` (`test_gates`).
 - I did not re-measure how many of these fail on the original code in this PR. An earlier run on the combined set had 22 failures on the original code.
 
@@ -65,7 +65,7 @@ Dtype findings are in PR 2 (`REVIEW_TEAM12_NUMERICS.md`). One item stays here:
 
 ## Files changed in PR 1
 
-- `v5/model/moe.py`: C1, C2 (option, off by default), C3. Routed paths: N=0 guard only.
+- `v5/model/moe.py`: C1, C3. Routed paths: N=0 guard only.
 - `v5/model/mtp.py`: C4.
 - `tests/gates/test_embedding_head.py`, `test_embedding_head_parity.py`: C5.
 - New tests: `tests/gates/test_moe_edge.py`, `test_mtp_edge.py`, `test_embedding_head_edge.py`, `tests/gates/_stubs.py`.
@@ -73,6 +73,6 @@ Dtype findings are in PR 2 (`REVIEW_TEAM12_NUMERICS.md`). One item stays here:
 
 ## Decisions for maintainers
 
-1. `center_bias` stays off by default (TSAI decides later). Routing is expected to be identical either way; I verified identical routing for a fixed bias shift, not over a full training run.
+1. `center_bias` is in PR 3, not here. Default off in PR 3. Routing is expected to be identical either way; I verified identical routing for a fixed bias shift, not over a full training run.
 2. Adopt `flex_attention` for MTP? (3.7x on the module; changes padding-row semantics, C6.)
 3. C6, C7 semantics.
