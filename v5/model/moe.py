@@ -82,17 +82,10 @@ def dispatch_rows(flat_x: torch.Tensor, K: int, order: torch.Tensor, dtype=None)
     return x.unsqueeze(1).expand(N, K, d).reshape(N * K, d)[order]
 
 
-def combine_rows(ye: torch.Tensor, order: torch.Tensor, N: int, K: int, w: Optional[torch.Tensor] = None) -> torch.Tensor:
-    """sum over the K slots of each token of ye [N*K, d] (rows in `order`), fp32, in a fixed order; returns [N, d] fp32.
-    w [N, K] (optional, token-major, e.g. topk_weight): the routing weights, multiplied in fp32 here instead of being rounded to the activation dtype first (review R-T12:
-    a bf16 `ye * w.to(bf16)` adds ~2.3e-3 relative error, one extra bf16 rounding; the fp32 multiply is 1.5x faster than the old fp32 copy + gather + sum).
-    Without w the gather is done in the ye dtype and the sum accumulates in fp32 (sum(dtype=fp32)): bitwise identical to the old `ye.float()[inv]...sum(1)`,
-    2.8x faster and 3x less peak memory for bf16 ye (no [N*K, d] fp32 copy)."""
+def combine_rows(ye: torch.Tensor, order: torch.Tensor, N: int, K: int) -> torch.Tensor:
+    """sum over the K slots of each token of ye [N*K, d] (rows in `order`), fp32, in a fixed order; returns [N, d] fp32"""
     inv = torch.empty_like(order); inv[order] = torch.arange(order.numel(), device=order.device)
-    g = ye[inv].view(N, K, ye.shape[-1])
-    if w is None:
-        return g.sum(1, dtype=torch.float32)
-    return (g * w.view(N, K, 1).float()).sum(1)
+    return ye.float()[inv].view(N, K, ye.shape[-1]).sum(1)
 
 
 class _AddAuxLoss(torch.autograd.Function):
@@ -121,7 +114,7 @@ class MoEConfig:
     router_logit_std: float = 0.05
     expert_init_std: float = 0.02
     down_init_std: Optional[float] = None   # None = expert_init_std; 0.0 = zero-init expert and shared down projections (X24 arm, paper 2609.19107 recipe)
-    center_bias: bool = True            # subtract the mean of logit_bias after each update (routing is unchanged; keeps the bias small enough to survive a bf16/fp16 cast)
+    center_bias: bool = False          # OPTIONAL (review R-T12): subtract the mean of logit_bias after each update. Off by default: it changes stored bias values; routing is unchanged in theory
     tiered_controller: bool = False     # V4 controller (EMA band, quadratic boost), default OFF
     tier_cap_lo: float = 0.02
     tier_cap_hi: float = 0.15
@@ -270,8 +263,8 @@ class MoEFFN(nn.Module):
         he = F.silu(gg(xs, self.W_gate.to(dt), offsets, N)) * gg(xs, self.W_up.to(dt), offsets, N)
         if self.training and self.cfg.dropout > 0:
             he = F.dropout(he, p=self.cfg.dropout)
-        ye = gg(he, self.W_down.to(dt), offsets, N)
-        return combine_rows(ye, order, N, K, topk_weight.reshape(N, K)).to(flat_x.dtype)    # P0.1: fixed-order fp32 combine (was index_add_ with repeated indices); routing weights multiplied in fp32 inside it (R-T12)
+        ye = gg(he, self.W_down.to(dt), offsets, N) * w.unsqueeze(-1).to(dt)
+        return combine_rows(ye, order, N, K).to(flat_x.dtype)                   # P0.1: fixed-order fp32 combine (was index_add_ with repeated indices)
 
     def _routed(self, flat_x, topk_idx, topk_weight):
         """Torch path: sort assignments by expert, per-expert SwiGLU on its token group, weighted index_add. Reference for the fused path."""
@@ -281,7 +274,7 @@ class MoEFFN(nn.Module):
             return flat_x.new_zeros(0, d)
         tok = torch.arange(N, device=flat_x.device).repeat_interleave(K)
         exp, w = topk_idx.reshape(-1), topk_weight.reshape(-1)
-        order = exp.argsort(stable=True)                                         # R-T12: stable, so the torch reference and the grouped path see the same token order per expert
+        order = exp.argsort()
         tok, exp, w = tok[order], exp[order], w[order]
         counts = torch.bincount(exp, minlength=self.cfg.num_experts).tolist()
         out = torch.zeros(N, d, device=flat_x.device, dtype=torch.float32)       # CRITIQUE2 H5: the 8 expert outputs of a token are summed in fp32
@@ -294,8 +287,8 @@ class MoEFFN(nn.Module):
             he = F.silu(xe @ self.W_gate[e].to(xe.dtype)) * (xe @ self.W_up[e].to(xe.dtype))
             if self.training and self.cfg.dropout > 0:
                 he = F.dropout(he, p=self.cfg.dropout)
-            ye = (he @ self.W_down[e].to(xe.dtype)).float() * we.unsqueeze(-1).float()   # R-T12: routing weight in fp32, as in the grouped path
-            out.index_add_(0, ti, ye)
+            ye = (he @ self.W_down[e].to(xe.dtype)) * we.unsqueeze(-1).to(xe.dtype)
+            out.index_add_(0, ti, ye.float())
             start += c
         return out.to(flat_x.dtype)
 

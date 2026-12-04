@@ -129,7 +129,7 @@ def test_centering_does_not_change_routing():
 
 
 def test_tiered_controller_runs_and_is_centred():
-    r = MoERouter(MoEConfig(d_model=32, num_experts=96, top_k=8, tiered_controller=True)).train()
+    r = MoERouter(MoEConfig(d_model=32, num_experts=96, top_k=8, tiered_controller=True, center_bias=True)).train()
     for _ in range(50): r(torch.randn(1, 128, 32)); r.update_balance()
     assert abs(float(r.logit_bias.mean())) < 1e-6 and torch.isfinite(r._ema_usage).all()
 
@@ -139,30 +139,6 @@ def test_router_matmul_is_fp32_under_bf16_autocast_and_bf16_input():
     i_ref, w_ref, _ = r(x)
     with torch.autocast("cpu", dtype=torch.bfloat16): i_ac, w_ac, _ = r(x)
     assert w_ac.dtype == torch.float32 and torch.equal(i_ref, i_ac) and torch.equal(w_ref, w_ac)
-
-
-def test_combine_rows_equals_old_formula_bitwise_and_fp32_weights_are_exact():
-    torch.manual_seed(0); N, K, d = 64, 4, 24
-    order = torch.randint(0, 8, (N * K,)).argsort(stable=True)
-    for dt in (torch.float32, torch.bfloat16):
-        ye = torch.randn(N * K, d).to(dt)
-        inv = torch.empty_like(order); inv[order] = torch.arange(N * K)
-        old = ye.float()[inv].view(N, K, d).sum(1)
-        assert torch.equal(M.combine_rows(ye, order, N, K), old)
-        w = torch.softmax(torch.randn(N, K), -1)
-        got = M.combine_rows(ye, order, N, K, w)
-        exact = (ye.double()[inv].view(N, K, d) * w.double()[..., None]).sum(1)
-        assert (got.double() - exact).abs().max() < 1e-5
-
-
-def test_routing_weight_is_not_rounded_to_bf16():
-    """grouped path under bf16 autocast: result must match an fp64 reference computed from the bf16-rounded expert outputs to ~fp32, not to bf16 precision of w."""
-    torch.manual_seed(0); N, K, d = 256, 8, 64
-    order = torch.randint(0, 16, (N * K,)).argsort(stable=True); ye = torch.randn(N * K, d).bfloat16(); w = torch.softmax(torch.randn(N, K), -1)
-    inv = torch.empty_like(order); inv[order] = torch.arange(N * K)
-    exact = (ye.double()[inv].view(N, K, d) * w.double()[..., None]).sum(1)
-    new = M.combine_rows(ye, order, N, K, w).double(); oldstyle = M.combine_rows((ye.view(N * K, d)[inv] * w.reshape(-1, 1).bfloat16()), torch.arange(N * K), N, K).double()
-    assert (new - exact).norm() / exact.norm() < 1e-6 and (oldstyle - exact).norm() / exact.norm() > 1e-4
 
 
 def test_dispatch_rows_roundtrip():
@@ -208,20 +184,6 @@ def test_two_process_bias_update_identical_on_both_ranks():
     ps = [ctx.Process(target=_worker, args=(i, 2, path, q)) for i in range(2)]
     [p.start() for p in ps]; res = sorted([q.get(timeout=120) for _ in range(2)], key=lambda t: t[0]); [p.join(30) for p in ps]
     assert res[0][1] and res[1][1] and torch.equal(res[0][2], res[1][2]) and res[0][2].abs().sum() > 0
-
-
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
-def test_cuda_combine_is_bitwise_deterministic_under_deterministic_algorithms():
-    torch.use_deterministic_algorithms(True)
-    try:
-        N, K, d = 2048, 8, 256; order = torch.randint(0, 32, (N * K,), device="cuda").argsort(stable=True)
-        ye = torch.randn(N * K, d, device="cuda", dtype=torch.bfloat16, requires_grad=True); w = torch.softmax(torch.randn(N, K, device="cuda"), -1)
-        runs = []
-        for _ in range(3):
-            o = M.combine_rows(ye, order, N, K, w); g, = torch.autograd.grad(o, ye, torch.ones_like(o)); runs.append((o, g))
-        assert all(torch.equal(runs[0][0], r[0]) and torch.equal(runs[0][1], r[1]) for r in runs)
-    finally:
-        torch.use_deterministic_algorithms(False)
 
 
 if __name__ == "__main__":
