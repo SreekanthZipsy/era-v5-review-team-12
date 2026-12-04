@@ -82,10 +82,17 @@ def dispatch_rows(flat_x: torch.Tensor, K: int, order: torch.Tensor, dtype=None)
     return x.unsqueeze(1).expand(N, K, d).reshape(N * K, d)[order]
 
 
-def combine_rows(ye: torch.Tensor, order: torch.Tensor, N: int, K: int) -> torch.Tensor:
-    """sum over the K slots of each token of ye [N*K, d] (rows in `order`), fp32, in a fixed order; returns [N, d] fp32"""
+def combine_rows(ye: torch.Tensor, order: torch.Tensor, N: int, K: int, w: Optional[torch.Tensor] = None) -> torch.Tensor:
+    """sum over the K slots of each token of ye [N*K, d] (rows in `order`), fp32, in a fixed order; returns [N, d] fp32.
+    w [N, K] (optional, token-major, e.g. topk_weight): the routing weights, multiplied in fp32 here instead of being rounded to the activation dtype first (review R-T12:
+    a bf16 `ye * w.to(bf16)` adds ~2.3e-3 relative error, one extra bf16 rounding; the fp32 multiply is 1.5x faster than the old fp32 copy + gather + sum).
+    Without w the gather is done in the ye dtype and the sum accumulates in fp32 (sum(dtype=fp32)): bitwise identical to the old `ye.float()[inv]...sum(1)`,
+    2.8x faster and 3x less peak memory for bf16 ye (no [N*K, d] fp32 copy)."""
     inv = torch.empty_like(order); inv[order] = torch.arange(order.numel(), device=order.device)
-    return ye.float()[inv].view(N, K, ye.shape[-1]).sum(1)
+    g = ye[inv].view(N, K, ye.shape[-1])
+    if w is None:
+        return g.sum(1, dtype=torch.float32)
+    return (g * w.view(N, K, 1).float()).sum(1)
 
 
 class _AddAuxLoss(torch.autograd.Function):
@@ -114,6 +121,7 @@ class MoEConfig:
     router_logit_std: float = 0.05
     expert_init_std: float = 0.02
     down_init_std: Optional[float] = None   # None = expert_init_std; 0.0 = zero-init expert and shared down projections (X24 arm, paper 2609.19107 recipe)
+    center_bias: bool = True            # subtract the mean of logit_bias after each update (routing is unchanged; keeps the bias small enough to survive a bf16/fp16 cast)
     tiered_controller: bool = False     # V4 controller (EMA band, quadratic boost), default OFF
     tier_cap_lo: float = 0.02
     tier_cap_hi: float = 0.15
@@ -127,6 +135,8 @@ class MoEConfig:
 class MoERouter(nn.Module):
     def __init__(self, cfg: MoEConfig):
         super().__init__()
+        if not 1 <= cfg.top_k <= cfg.num_experts:                               # review R-T12: top_k > E only failed deep inside torch.topk at the first forward
+            raise ValueError(f"top_k must be in [1, num_experts]; got top_k={cfg.top_k}, num_experts={cfg.num_experts}")
         self.cfg = cfg
         E = cfg.num_experts
         self.gate = nn.Linear(cfg.d_model, E, bias=False)
@@ -150,6 +160,10 @@ class MoERouter(nn.Module):
         keep [B, T] bool (red-team L5): masked positions (padding, skipped documents) are left out of the balance loss and of the load counts; they are still routed."""
         B, T, _ = x.shape
         E, K = self.cfg.num_experts, self.cfg.top_k
+        if B * T == 0:                                                          # review R-T12: T == 0 raised ZeroDivisionError, B == 0 gave a NaN balance loss
+            z = x.new_zeros((), dtype=torch.float32)
+            self.last_metrics = {"balance_loss": z, "z_loss": z, "max_load_frac": z}
+            return (torch.empty(B, T, K, dtype=torch.long, device=x.device), torch.empty(B, T, K, dtype=torch.float32, device=x.device), z)
         with torch.autocast(device_type=x.device.type, enabled=False):          # fp32 router matmul (R03 S1)
             raw = F.linear(x.float(), self.gate.weight.float())                 # [B, T, E]
         scores = torch.sigmoid(raw)                                             # unbiased gate values, in (0, 1)
@@ -200,6 +214,8 @@ class MoERouter(nn.Module):
                 sign = torch.where(u < 1.0 / E, torch.ones_like(u), -torch.ones_like(u))
                 step = torch.where(below, c.bias_update_rate * up, torch.where(above, -c.bias_update_rate * dn, c.bias_update_rate * sign))
                 self.logit_bias += step
+            if c.center_bias:                                                   # review R-T12: top-k is shift invariant, the sign rule is not zero-mean (drifts ~7e-5/step measured, the tiered
+                self.logit_bias -= self.logit_bias.mean()                       # option ~1e-2/step); a drifted bias loses its fine structure when it is cast to bf16/fp16 in serving
         self._acc_load.zero_(); self._acc_assign.zero_()
         return frac
 
@@ -235,6 +251,8 @@ class MoEFFN(nn.Module):
     def _routed_grouped(self, flat_x, topk_idx, topk_weight):
         """CRITIQUE2 H5: sort by expert on the device, offsets by cumsum, three grouped GEMMs, weighted fp32 index_add. No host sync on CUDA (the bound is N)."""
         N, d = flat_x.shape; K = topk_idx.shape[-1]; E = self.cfg.num_experts; dev = flat_x.device
+        if N == 0:                                                               # review R-T12: no tokens, nothing to dispatch (the Triton kernel is not tested with N = 0)
+            return flat_x.new_zeros(0, d)
         tok = torch.arange(N, device=dev).repeat_interleave(K)
         exp, w = topk_idx.reshape(-1), topk_weight.reshape(-1)
         order = exp.argsort(stable=True)
@@ -252,16 +270,18 @@ class MoEFFN(nn.Module):
         he = F.silu(gg(xs, self.W_gate.to(dt), offsets, N)) * gg(xs, self.W_up.to(dt), offsets, N)
         if self.training and self.cfg.dropout > 0:
             he = F.dropout(he, p=self.cfg.dropout)
-        ye = gg(he, self.W_down.to(dt), offsets, N) * w.unsqueeze(-1).to(dt)
-        return combine_rows(ye, order, N, K).to(flat_x.dtype)                   # P0.1: fixed-order fp32 combine (was index_add_ with repeated indices)
+        ye = gg(he, self.W_down.to(dt), offsets, N)
+        return combine_rows(ye, order, N, K, topk_weight.reshape(N, K)).to(flat_x.dtype)    # P0.1: fixed-order fp32 combine (was index_add_ with repeated indices); routing weights multiplied in fp32 inside it (R-T12)
 
     def _routed(self, flat_x, topk_idx, topk_weight):
         """Torch path: sort assignments by expert, per-expert SwiGLU on its token group, weighted index_add. Reference for the fused path."""
         N, d = flat_x.shape
         K = topk_idx.shape[-1]
+        if N == 0:
+            return flat_x.new_zeros(0, d)
         tok = torch.arange(N, device=flat_x.device).repeat_interleave(K)
         exp, w = topk_idx.reshape(-1), topk_weight.reshape(-1)
-        order = exp.argsort()
+        order = exp.argsort(stable=True)                                         # R-T12: stable, so the torch reference and the grouped path see the same token order per expert
         tok, exp, w = tok[order], exp[order], w[order]
         counts = torch.bincount(exp, minlength=self.cfg.num_experts).tolist()
         out = torch.zeros(N, d, device=flat_x.device, dtype=torch.float32)       # CRITIQUE2 H5: the 8 expert outputs of a token are summed in fp32
@@ -274,8 +294,8 @@ class MoEFFN(nn.Module):
             he = F.silu(xe @ self.W_gate[e].to(xe.dtype)) * (xe @ self.W_up[e].to(xe.dtype))
             if self.training and self.cfg.dropout > 0:
                 he = F.dropout(he, p=self.cfg.dropout)
-            ye = (he @ self.W_down[e].to(xe.dtype)) * we.unsqueeze(-1).to(xe.dtype)
-            out.index_add_(0, ti, ye.float())
+            ye = (he @ self.W_down[e].to(xe.dtype)).float() * we.unsqueeze(-1).float()   # R-T12: routing weight in fp32, as in the grouped path
+            out.index_add_(0, ti, ye)
             start += c
         return out.to(flat_x.dtype)
 

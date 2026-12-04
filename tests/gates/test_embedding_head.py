@@ -68,3 +68,11 @@ ok = (res["input_fwd_maxerr"] < 1e-4 and res["head_fwd_maxerr"] < 1e-3 and res["
       and res["input_bwd_maxrel"] < 1e-4 and not res["head_params_without_grad"] and not res["input_params_without_grad"]
       and res["train_without_begin_step_raises"] and res["same_mask_same_output"] and res["eval_has_no_mask"] and res["codec_dtype_after_bf16"] == "torch.float64")
 print("GATES_PASS" if ok else "GATES_FAIL")
+
+
+def test_gates():          # review R-T12: pytest used to collect 0 tests and exit 5/"pass" even when the script printed GATES_FAIL; the script also exited 0 on failure
+    assert ok, res
+
+
+if __name__ == "__main__":
+    sys.exit(0 if ok else 1)

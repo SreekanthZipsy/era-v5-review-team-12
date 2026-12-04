@@ -15,3 +15,11 @@ ids = torch.randint(0, V, (4, 33)); h = torch.randn(40, W)
 e = float((li(ids) - mi(ids)).abs().max()); l = float((lh(h) - mh(h)).abs().max())
 print("V", V, "codec D", mine.D, "input maxdiff", e, "head maxdiff", l, "bitwise input", bool(torch.equal(li(ids), mi(ids))), "bitwise head", bool(torch.equal(lh(h), mh(h))))
 print("PARITY_PASS" if e < 1e-6 and l < 1e-5 else "PARITY_FAIL")
+
+
+def test_parity():         # review R-T12: see test_embedding_head.py (needs the lab repo: week2.kas_v2 and $V5_LAB/inputs/raw_table_P32.npz, NOT in this repo)
+    assert e < 1e-6 and l < 1e-5, (e, l)
+
+
+if __name__ == "__main__":
+    sys.exit(0 if e < 1e-6 and l < 1e-5 else 1)

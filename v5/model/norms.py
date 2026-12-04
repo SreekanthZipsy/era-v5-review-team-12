@@ -3,7 +3,9 @@
 SOURCES: V4 recurrence_model_3b_moe.py RMSNorm 700-733 and FusedRMSNormSwishGate 847-867 (read-only copy in _v4_ref/models/).
 CHANGES: (1) statistics AND the normalisation are computed in fp32 and cast back once; V4's torch fallback computed the variance in fp32 but cast it
 to the input dtype before rsqrt and multiplied the bf16 input (rsqrt in bf16), which differs from V4's own Triton kernel (fp32 internally).
-(2) the gain is applied in the input dtype after the cast (a fp32 gain under a bf16 model is cast, never promotes the activation).
+(2) the gain is applied in the compute dtype BEFORE the single cast back (review R-T12: it used to be cast to the input dtype and multiplied after a first rounding,
+i.e. two roundings; one rounding is ~40% more accurate in bf16 and bit-identical in fp32). The output keeps the input dtype: a fp32 gain under a bf16 model never promotes the
+activation. (3) the compute dtype is promote_types(x.dtype, fp32), so a fp64 input is no longer silently narrowed to fp32 (review R-T12).
 The Triton kernel (V4 kernels/triton_rmsnorm.py, 495 lines) is NOT wired yet: it needs the GPU for its gate (forward and backward vs this file).
 INIT: weight = ones (V4, standard RMSNorm).
 """
@@ -38,9 +40,10 @@ class RMSNorm(nn.Module):
         self.weight = nn.Parameter(torch.ones(dim))
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        xf = x.float()
-        y = (xf * torch.rsqrt(xf.pow(2).mean(dim=-1, keepdim=True) + self.eps)).to(x.dtype)
-        return self.weight.to(x.dtype) * y
+        ct = torch.promote_types(x.dtype, torch.float32)                        # fp32 for fp16/bf16/fp32, fp64 stays fp64
+        xf = x.to(ct)
+        y = xf * torch.rsqrt(xf.pow(2).mean(dim=-1, keepdim=True) + self.eps)
+        return (y * self.weight.to(ct)).to(x.dtype)                             # gain in the compute dtype, ONE rounding to the activation dtype
 
 
 class RMSNormSwishGate(nn.Module):

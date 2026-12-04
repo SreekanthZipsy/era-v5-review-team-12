@@ -45,6 +45,8 @@ class SlidingWindowGQA(nn.Module):
 
     def forward(self, x, attention_mask=None, doc_ids=None):
         B, T, _ = x.shape
+        if T == 0:                                                                                           # review R-T12: range(0, 0, 0) raised ValueError
+            return self.o_proj(x.new_zeros(B, 0, self.H * self.hd))
         q = self.q_proj(x).view(B, T, self.H, self.hd); k = self.k_proj(x).view(B, T, self.Hk, self.hd); v = self.v_proj(x).view(B, T, self.Hk, self.hd)
         cos, sin = self.rotary_emb.tables(T, x.device)
         q, k = self.rotary_emb.apply(q.float(), cos, sin), self.rotary_emb.apply(k.float(), cos, sin)
